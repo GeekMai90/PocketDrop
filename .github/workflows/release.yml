@@ -1,0 +1,204 @@
+name: Release PocketDrop
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '仅构建演练，不创建 GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pocketdrop-release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Package (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Apple Silicon (arm64)
+            arch: arm64
+            os: macos-26
+          - label: Intel (x86_64)
+            arch: x86_64
+            os: macos-26-intel
+    runs-on: ${{ matrix.os }}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read and validate version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/CFBundleShortVersionString/{getline; gsub(/.*<string>|<\/string>.*/, ""); print; exit}' Scripts/build.sh)"
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Invalid CFBundleShortVersionString in Scripts/build.sh: $VERSION"
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TAG_VER="${TAG#v}"
+            if [[ "$TAG_VER" != "$VERSION" ]]; then
+              echo "::error::Tag ($TAG) does not match Scripts/build.sh version ($VERSION)"
+              exit 1
+            fi
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Validated PocketDrop version: $VERSION (arch=${{ matrix.arch }})"
+
+      - name: Install Switch MTP dependencies
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install libusb libmtp
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Package DMG (signed with certificate if configured)
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          CODESIGN_CERT_P12_BASE64: ${{ secrets.CODESIGN_CERT_P12_BASE64 }}
+          CODESIGN_CERT_PASSWORD: ${{ secrets.CODESIGN_CERT_PASSWORD }}
+          CODESIGN_IDENTITY_SHA1: ${{ secrets.CODESIGN_IDENTITY_SHA1 }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+
+          DIST_DIR="$RUNNER_TEMP/pocketdrop-dist"
+          mkdir -p "$DIST_DIR"
+
+          KC_PATH=""
+          ORIG_KCS=()
+          cleanup_keychain() {
+            if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${ORIG_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+            if [[ -n "$KC_PATH" && -f "$KC_PATH" ]]; then
+              security delete-keychain "$KC_PATH" >/dev/null 2>&1 || true
+              rm -f "$KC_PATH"
+            fi
+          }
+          trap cleanup_keychain EXIT
+
+          if [[ -n "${CODESIGN_CERT_P12_BASE64:-}" && -n "${CODESIGN_CERT_PASSWORD:-}" && -n "${CODESIGN_IDENTITY_SHA1:-}" ]]; then
+            echo "Importing configured code signing certificate into temporary keychain..."
+            while IFS= read -r line; do
+              kc="$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*"(.*)"[[:space:]]*$/\1/')"
+              [[ -n "$kc" ]] && ORIG_KCS+=("$kc")
+            done < <(security list-keychains -d user)
+
+            KC_PATH="$RUNNER_TEMP/pocketdrop-release.keychain-db"
+            P12_PATH="$RUNNER_TEMP/pocketdrop-cert.p12"
+            KC_PASS="$(openssl rand -hex 24)"
+
+            printf '%s' "$CODESIGN_CERT_P12_BASE64" | base64 --decode > "$P12_PATH"
+            chmod 0600 "$P12_PATH"
+
+            security create-keychain -p "$KC_PASS" "$KC_PATH"
+            security set-keychain-settings -lut 1800 "$KC_PATH"
+            security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+            if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "$KC_PATH" "${ORIG_KCS[@]}"
+            else
+              security list-keychains -d user -s "$KC_PATH"
+            fi
+            security import "$P12_PATH" -P "$CODESIGN_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH" >/dev/null
+            rm -f "$P12_PATH"
+            unset KC_PASS
+
+            SIGN_IDENTITY="$CODESIGN_IDENTITY_SHA1"
+          else
+            echo "::notice::Code signing secrets not configured; falling back to ad-hoc signing (-)."
+            SIGN_IDENTITY="-"
+          fi
+
+          SIGN_IDENTITY="$SIGN_IDENTITY" bash Scripts/package-release.sh \
+            --expected-version "$VERSION" \
+            --output-dir "$DIST_DIR"
+
+          ls -lh "$DIST_DIR"
+
+      - name: Upload ${{ matrix.arch }} DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocketdrop-${{ matrix.arch }}
+          path: ${{ runner.temp }}/pocketdrop-dist/PocketDrop-*-${{ matrix.arch }}.dmg*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify expected release assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          for arch in arm64 x86_64; do
+            test -f "release-assets/PocketDrop-${VERSION}-${arch}.dmg"
+            test -f "release-assets/PocketDrop-${VERSION}-${arch}.dmg.sha256"
+            (cd release-assets && sha256sum -c "PocketDrop-${VERSION}-${arch}.dmg.sha256")
+          done
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          sed 's/^          //' > "$NOTES_FILE" <<EOF
+          ## PocketDrop ${VERSION}
+
+          macOS 26 原生掌机工具，支持 Nintendo 3DS FTPD 文件管理与 Nintendo Switch DBI USB 游戏安装。
+
+          ### 下载说明（请按 Mac 芯片选择）
+          - **Apple Silicon（M1 / M2 / M3 / M4 等）**：下载 \`PocketDrop-${VERSION}-arm64.dmg\`
+          - **Intel Mac**：下载 \`PocketDrop-${VERSION}-x86_64.dmg\`
+
+          ### 校验文件完整性
+          \`\`\`bash
+          shasum -a 256 -c PocketDrop-${VERSION}-arm64.dmg.sha256
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "PocketDrop ${VERSION}" \
+              --notes-file "$NOTES_FILE"
+          fi

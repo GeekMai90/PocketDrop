@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pocketdrop-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Apple Silicon (arm64)
+            os: macos-26
+          - label: Intel (x86_64)
+            os: macos-26-intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Switch MTP dependencies
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install libusb libmtp
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Verify release packaging (dry-run)
+        env:
+          SIGN_IDENTITY: '-'
+        run: |
+          bash Scripts/package-release.sh --output-dir "$RUNNER_TEMP/dist"
+          ls -lh "$RUNNER_TEMP/dist"
