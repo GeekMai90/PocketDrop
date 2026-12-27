@@ -22,7 +22,7 @@ fetch_bottle() {
   fi
   local archive=""
   for tag in "${tags[@]}"; do
-    if brew fetch --force-bottle --bottle-tag="$tag" "$pkg" >/dev/null 2>&1; then
+    if brew fetch --bottle-tag="$tag" "$pkg" >/dev/null 2>&1; then
       archive="$(brew --cache --bottle-tag="$tag" "$pkg")"
       if [[ -f "$archive" ]]; then
         break
