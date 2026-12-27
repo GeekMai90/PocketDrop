@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EXPECTED_VERSION=""
 OUTPUT_DIR="$REPO_ROOT/dist"
+ARCH="$(uname -m)"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -15,6 +16,10 @@ while [[ $# -gt 0 ]]; do
       OUTPUT_DIR="${2:?missing value for --output-dir}"
       shift 2
       ;;
+    --arch)
+      ARCH="${2:?missing value for --arch}"
+      shift 2
+      ;;
     *)
       echo "Unknown argument: $1" >&2
       exit 2
@@ -23,13 +28,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 cd "$REPO_ROOT"
-bash Scripts/build.sh
+TARGET_ARCH="$ARCH" bash Scripts/build.sh
 
 APP="$REPO_ROOT/.build/PocketDrop.app"
 PLIST="$APP/Contents/Info.plist"
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
-ARCH="$(uname -m)"
 
 if [[ "$BUNDLE_ID" != "app.pocketdrop.mac" ]]; then
   echo "ERROR: Unexpected CFBundleIdentifier: $BUNDLE_ID" >&2

@@ -21,18 +21,8 @@ concurrency:
 
 jobs:
   build:
-    name: Build & Package (${{ matrix.label }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Apple Silicon (arm64)
-            arch: arm64
-            os: macos-26
-          - label: Intel (x86_64)
-            arch: x86_64
-            os: macos-26-intel
-    runs-on: ${{ matrix.os }}
+    name: Build & Package (arm64 & x86_64)
+    runs-on: macos-26-intel
     outputs:
       version: ${{ steps.meta.outputs.version }}
     steps:
@@ -46,7 +36,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="$(awk '/CFBundleShortVersionString/{getline; gsub(/.*<string>|<\/string>.*/, ""); print; exit}' Scripts/build.sh)"
+          VERSION="$(sed -n 's/.*<key>CFBundleShortVersionString<\/key><string>\([^<]*\)<\/string>.*/\1/p' Scripts/build.sh | head -n 1)"
           if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::Invalid CFBundleShortVersionString in Scripts/build.sh: $VERSION"
             exit 1
@@ -60,7 +50,7 @@ jobs:
             fi
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Validated PocketDrop version: $VERSION (arch=${{ matrix.arch }})"
+          echo "Validated PocketDrop version: $VERSION"
 
       - name: Install Switch MTP dependencies
         run: |
@@ -70,7 +60,7 @@ jobs:
       - name: Run unit tests
         run: swift test
 
-      - name: Package DMG (signed with certificate if configured)
+      - name: Package Apple Silicon & Intel DMGs
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -131,17 +121,20 @@ jobs:
             SIGN_IDENTITY="-"
           fi
 
-          SIGN_IDENTITY="$SIGN_IDENTITY" bash Scripts/package-release.sh \
-            --expected-version "$VERSION" \
-            --output-dir "$DIST_DIR"
+          for arch in arm64 x86_64; do
+            SIGN_IDENTITY="$SIGN_IDENTITY" bash Scripts/package-release.sh \
+              --arch "$arch" \
+              --expected-version "$VERSION" \
+              --output-dir "$DIST_DIR"
+          done
 
           ls -lh "$DIST_DIR"
 
-      - name: Upload ${{ matrix.arch }} DMG artifact
+      - name: Upload release DMG artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: pocketdrop-${{ matrix.arch }}
-          path: ${{ runner.temp }}/pocketdrop-dist/PocketDrop-*-${{ matrix.arch }}.dmg*
+          name: pocketdrop-release-assets
+          path: ${{ runner.temp }}/pocketdrop-dist/PocketDrop-*.dmg*
           if-no-files-found: error
 
   publish:
@@ -152,11 +145,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download all architecture artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
+          name: pocketdrop-release-assets
           path: release-assets
-          merge-multiple: true
 
       - name: Verify expected release assets
         shell: bash

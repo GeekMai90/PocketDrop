@@ -1,13 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-swift build -c release
+TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
+export TARGET_ARCH
+swift build -c release --arch "$TARGET_ARCH"
+BIN_PATH="$(swift build -c release --arch "$TARGET_ARCH" --show-bin-path)/PocketDrop"
 app=.build/PocketDrop.app
+rm -rf "$app"
 mkdir -p "$app/Contents/"{MacOS,Resources} .build/PocketDrop.iconset
 swift Scripts/Icon.swift .build/PocketDrop.iconset
 iconutil -c icns .build/PocketDrop.iconset -o "$app/Contents/Resources/PocketDrop.icns"
 cp Sources/PocketDrop/Resources/*.png "$app/Contents/Resources/"
-cp .build/release/PocketDrop "$app/Contents/MacOS/"
+cp "$BIN_PATH" "$app/Contents/MacOS/PocketDrop"
 strip -x "$app/Contents/MacOS/PocketDrop"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
