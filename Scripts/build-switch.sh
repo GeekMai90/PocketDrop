@@ -13,27 +13,37 @@ fetch_bottle() {
   local arch="$2"
   local dest="$3"
   mkdir -p "$dest"
-  export HOMEBREW_NO_AUTO_UPDATE=1
-  local tags=()
-  if [[ "$arch" == "arm64" ]]; then
-    tags=(arm64_tahoe arm64_sequoia arm64_sonoma)
-  else
-    tags=(tahoe sequoia sonoma)
-  fi
-  local archive=""
-  for tag in "${tags[@]}"; do
-    if brew fetch --bottle-tag="$tag" "$pkg" >/dev/null 2>&1; then
-      archive="$(brew --cache --bottle-tag="$tag" "$pkg")"
-      if [[ -f "$archive" ]]; then
-        break
-      fi
-    fi
-  done
-  if [[ -z "$archive" || ! -f "$archive" ]]; then
-    echo "ERROR: Failed to fetch Homebrew bottle for $pkg ($arch)" >&2
-    exit 1
-  fi
-  tar xzf "$archive" -C "$dest"
+  python3 - "$pkg" "$arch" "$dest" <<'PY'
+import hashlib, json, os, sys, tarfile, urllib.request
+
+pkg, arch, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+api_url = f"https://formulae.brew.sh/api/formula/{pkg}.json"
+data = json.loads(urllib.request.urlopen(api_url, timeout=30).read())
+files = data["bottle"]["stable"]["files"]
+candidates = (
+    ["arm64_tahoe", "arm64_sequoia", "arm64_sonoma", "arm64_golden_gate"]
+    if arch == "arm64"
+    else ["tahoe", "sequoia", "sonoma", "ventura"]
+)
+chosen = next((files[t] for t in candidates if t in files), None)
+if not chosen:
+    sys.exit(f"ERROR: No Homebrew bottle for {pkg} ({arch}) in {list(files.keys())}")
+
+token_url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/{pkg}:pull"
+token = json.loads(urllib.request.urlopen(token_url, timeout=30).read())["token"]
+req = urllib.request.Request(chosen["url"], headers={"Authorization": f"Bearer {token}"})
+blob = urllib.request.urlopen(req, timeout=120).read()
+digest = hashlib.sha256(blob).hexdigest()
+if digest != chosen["sha256"]:
+    sys.exit(f"ERROR: SHA-256 mismatch for {pkg}: expected {chosen['sha256']}, got {digest}")
+
+archive = os.path.join(dest, f"{pkg}-{arch}.tar.gz")
+with open(archive, "wb") as f:
+    f.write(blob)
+with tarfile.open(archive, "r:gz") as tf:
+    tf.extractall(dest, filter="tar")
+os.remove(archive)
+PY
 }
 
 if [[ "$TARGET_ARCH" == "$HOST_ARCH" ]]; then
